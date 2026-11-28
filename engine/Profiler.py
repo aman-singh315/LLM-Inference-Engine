@@ -1,84 +1,179 @@
-import types
+
 import time
 import torch
 
-# NEW profile_stats dict — different phases than the old gather_kv version,
-# since the new decode_step doesn't have gather_kv/cache_build/writeback at all
-profile_stats_v2 = {
-    "meta_embed_rope": 0.0,   # building indptr/indices/last_page_len + embedding + RoPE cos/sin
-    "qkv_proj": 0.0,          # q_proj/k_proj/v_proj + RoPE apply, summed across all 22 layers
-    "kv_write": 0.0,          # writing new token's k/v into block_pool, summed across all layers
-    "attention": 0.0,         # flashinfer_wrapper.run(), summed across all layers
-    "o_proj": 0.0,
-    "mlp": 0.0,
-    "final_head": 0.0,        # final_norm + lm_head
-    "bookkeeping": 0.0,       # request state updates at the end
-    "steps": 0,
-    "mlp_layernorm": 0.0,
-    # "mlp_core" : 0.0,
-    "mlp_residual" : 0.0,
-    "mlp_gate_proj": 0.0,
-    "mlp_up_proj": 0.0,
-    "mlp_activation": 0.0,
-    "mlp_mul": 0.0,
-    "mlp_down_proj": 0.0,
-}
+# ============================================================
+# PROFILER STATE
+# ============================================================
+
+profile_events = {}
+profile_cpu_stats = {}
+profile_steps = 0
+
+
+def reset_profiler():
+    global profile_events, profile_cpu_stats, profile_steps
+
+    profile_events = {}
+    profile_cpu_stats = {}
+    profile_steps = 0
+
+
+def start_event(stream):
+    event = torch.cuda.Event(enable_timing=True)
+    event.record(stream)
+    return event
+
+
+def end_event(name, start, stream):
+    end = torch.cuda.Event(enable_timing=True)
+    end.record(stream)
+
+    profile_events.setdefault(name, []).append((start, end))
+
+
+def add_cpu_time(name, elapsed):
+    profile_cpu_stats[name] = (
+        profile_cpu_stats.get(name, 0.0) + elapsed
+    )
+
+
+# ============================================================
+# INSTRUMENTED DECODE STEP
+# ============================================================
 
 @torch.no_grad()
 def instrumented_decode_step_v2(self):
+
+    global profile_steps
+
     active_reqs = [
         r for r in self.scheduler.active
         if not r.finished and r.state is not None
     ]
+
     if not active_reqs:
         return
 
     batch_size = len(active_reqs)
     device = self.device
+    profile_stream = torch.cuda.current_stream(device)
 
-    torch.cuda.synchronize()
-    t0 = time.time()
+    # --------------------------------------------------------
+    # GPU timeline start
+    # --------------------------------------------------------
+
+    total_gpu_start = start_event(profile_stream)
+
+    # --------------------------------------------------------
+    # 1. METADATA CONSTRUCTION
+    # --------------------------------------------------------
+
+    cpu_start = time.perf_counter()
 
     new_token_block_ids = []
     new_token_offsets = []
     position_ids_list = []
 
     for req in active_reqs:
+
         token_idx = req.state.total_tokens
+
         if token_idx % self.block_size == 0:
             block_id = self.block_pool.allocate()
             req.state.block_ids.append(block_id)
-        block_id = req.state.block_ids[token_idx // self.block_size]
+
+        block_id = req.state.block_ids[
+            token_idx // self.block_size
+        ]
+
         offset = token_idx % self.block_size
+
         new_token_block_ids.append(block_id)
         new_token_offsets.append(offset)
         position_ids_list.append(token_idx)
 
-    last_tokens = torch.tensor(
-        [[req.last_token.item()] for req in active_reqs],
-        dtype=torch.long, device=device
+    # Avoid per-request .item() synchronization.
+    last_tokens = torch.cat(
+        [req.last_token for req in active_reqs],
+        dim=0
     )
+
+    # Changes made to implement the and profile the custom rope cuda kernel =====================================================
+    # position_ids = torch.tensor(
+    #     [[p] for p in position_ids_list],
+    #     dtype=torch.long,
+    #     device=device
+    # )
+    if position_ids_list:
+      max_position = max(position_ids_list)
+
+      if max_position >= self.rope_cos_cache.shape[0]:
+        raise RuntimeError(
+          f"RoPE position {max_position} exceeds cache length "
+          f"{self.rope_cos_cache.shape[0]}"
+        )
+
     position_ids = torch.tensor(
-        [[p] for p in position_ids_list],
-        dtype=torch.long, device=device
+      position_ids_list,
+      dtype=torch.long,
+      device=device
     )
 
-    hidden_states = self.embed_tokens(last_tokens)
-    cos, sin = self.rotary_emb(hidden_states, position_ids)
+    #End ======================================================================================================
 
-    block_counts = [len(req.state.block_ids) for req in active_reqs]
+    block_counts = [
+        len(req.state.block_ids)
+        for req in active_reqs
+    ]
+
+    # Build indptr using ordinary Python integers.
+    indptr_list = [0]
+
+    for count in block_counts:
+        indptr_list.append(indptr_list[-1] + count)
+
+    indices_list = [
+        bid
+        for req in active_reqs
+        for bid in req.state.block_ids
+    ]
+
+    last_page_len_list = [
+        (req.state.total_tokens % self.block_size) + 1
+        for req in active_reqs
+    ]
+
     indptr = torch.tensor(
-        [0] + list(torch.cumsum(torch.tensor(block_counts), dim=0)),
-        dtype=torch.int32, device=device
+        indptr_list,
+        dtype=torch.int32,
+        device=device
     )
+
     indices = torch.tensor(
-        [bid for req in active_reqs for bid in req.state.block_ids],
-        dtype=torch.int32, device=device
+        indices_list,
+        dtype=torch.int32,
+        device=device
     )
+
     last_page_len = torch.tensor(
-        [((req.state.total_tokens + 1 - 1) % self.block_size) + 1 for req in active_reqs],
-        dtype=torch.int32, device=device
+        last_page_len_list,
+        dtype=torch.int32,
+        device=device
     )
+
+    add_cpu_time(
+        "metadata_build_host",
+        time.perf_counter() - cpu_start
+    )
+
+    # --------------------------------------------------------
+    # 2. FLASHINFER PLAN
+    # --------------------------------------------------------
+
+    plan_cpu_start = time.perf_counter()
+
+    plan_gpu_start = start_event(profile_stream)
 
     self.flashinfer_wrapper.plan(
         indptr=indptr,
@@ -92,232 +187,395 @@ def instrumented_decode_step_v2(self):
         data_type=torch.float16,
     )
 
-    torch.cuda.synchronize()
-    t1 = time.time()
-    profile_stats_v2["meta_embed_rope"] += (t1 - t0)
+    end_event("flashinfer_plan", plan_gpu_start, profile_stream)
 
-    # new insert
-    new_token_block_ids_t = torch.tensor(new_token_block_ids, dtype=torch.long, device=device)
-    new_token_offsets_t = torch.tensor(new_token_offsets, dtype=torch.long, device=device)
+    add_cpu_time(
+        "flashinfer_plan_host",
+        time.perf_counter() - plan_cpu_start
+    )
+
+    # --------------------------------------------------------
+    # 3. EMBEDDING + ROPE COS/SIN
+    # --------------------------------------------------------
+# changes made for custom rope cuda kernel we are commenting out cos/sin ================================================================
+    event = start_event(profile_stream)
+
+    hidden_states = self.embed_tokens(last_tokens)
+
+    # cos, sin = self.rotary_emb(
+    #     hidden_states,
+    #     position_ids
+    # )
+
+    end_event("embed_rope", event, profile_stream)
+# END ======================================================================================================================================
+    # Prepare KV write indices.
+    new_token_block_ids_t = torch.tensor(
+        new_token_block_ids,
+        dtype=torch.long,
+        device=device
+    )
+
+    new_token_offsets_t = torch.tensor(
+        new_token_offsets,
+        dtype=torch.long,
+        device=device
+    )
+
+    # ========================================================
+    # TRANSFORMER LAYERS
+    # ========================================================
 
     for layer_idx, layer in enumerate(self.layers):
 
+        # ----------------------------------------------------
+        # INPUT LAYER NORM
+        # ----------------------------------------------------
+
         residual = hidden_states
+
         hidden_states = layer.input_layernorm(hidden_states)
 
-        torch.cuda.synchronize()
-        ta = time.time()
+        # ----------------------------------------------------
+        # Q PROJECTION
+        # ----------------------------------------------------
 
-        # q = layer.self_attn.q_proj(hidden_states)
-        # k = layer.self_attn.k_proj(hidden_states)
-        # v = layer.self_attn.v_proj(hidden_states)
-        # q = q.view(batch_size, self.num_q_heads, self.head_dim)
-        # k = k.view(batch_size, self.num_kv_heads, self.head_dim)
-        # v = v.view(batch_size, self.num_kv_heads, self.head_dim)
+        event = start_event(profile_stream)
 
-        # ---- fused QKV projection ----
-        qkv = torch.nn.functional.linear(hidden_states, self.fused_qkv_weights[layer_idx])
-        q, k, v = torch.split(qkv, [self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
+        q = layer.self_attn.q_proj(hidden_states)
 
-        q = q.view(batch_size, self.num_q_heads, self.head_dim)
-        k = k.view(batch_size, self.num_kv_heads, self.head_dim)
-        v = v.view(batch_size, self.num_kv_heads, self.head_dim)
+        end_event("q_proj", event, profile_stream)
 
+        # ----------------------------------------------------
+        # K PROJECTION
+        # ----------------------------------------------------
 
+        event = start_event(profile_stream)
 
-        q, k = apply_rotary_pos_emb(q.unsqueeze(2), k.unsqueeze(2), cos, sin)
-        q = q.squeeze(2)
-        k = k.squeeze(2)
+        k = layer.self_attn.k_proj(hidden_states)
 
-        torch.cuda.synchronize()
-        tb = time.time()
-        profile_stats_v2["qkv_proj"] += (tb - ta)
+        end_event("k_proj", event, profile_stream)
 
-        # for i in range(batch_size):
-        #     b_id = new_token_block_ids[i]
-        #     off = new_token_offsets[i]
-        #     self.block_pool.keys[layer_idx, b_id, :, off, :] = k[i]
-        #     self.block_pool.values[layer_idx, b_id, :, off, :] = v[i]
-        self.block_pool.keys[layer_idx, new_token_block_ids_t, :, new_token_offsets_t, :] = k
-        self.block_pool.values[layer_idx, new_token_block_ids_t, :, new_token_offsets_t, :] = v
+        # ----------------------------------------------------
+        # V PROJECTION
+        # ----------------------------------------------------
 
+        event = start_event(profile_stream)
 
-        torch.cuda.synchronize()
-        tc = time.time()
-        profile_stats_v2["kv_write"] += (tc - tb)
+        v = layer.self_attn.v_proj(hidden_states)
 
+        end_event("v_proj", event, profile_stream)
 
-        torch.cuda.synchronize()
-        tattn_start = time.perf_counter()
+        # ----------------------------------------------------
+        # RESHAPE + ROTARY APPLICATION
+        # ----------------------------------------------------
+
+        q = q.view(
+            batch_size,
+            self.num_q_heads,
+            self.head_dim
+        )
+
+        k = k.view(
+            batch_size,
+            self.num_kv_heads,
+            self.head_dim
+        )
+
+        v = v.view(
+            batch_size,
+            self.num_kv_heads,
+            self.head_dim
+        )
+# Changes made for custom rope cuda kernel =================================================================
+        # event = start_event(profile_stream)
+
+        # q, k = apply_rotary_pos_emb(
+        #     q.unsqueeze(2),
+        #     k.unsqueeze(2),
+        #     cos,
+        #     sin
+        # )
+
+        # q = q.squeeze(2)
+        # k = k.squeeze(2)
+
+        # end_event("rope_apply", event, profile_stream)
+
+        # custom fused cuda RoPE v1
+        event = start_event(profile_stream)
+
+        self.rope_kernel.fused_rope_(
+          q,
+          k,
+          self.rope_cos_cache,
+          self.rope_sin_cache,
+          position_ids
+        )
+        end_event("custom_rope_v1", event, profile_stream)
+# END  =======================================================================================================
+
+        # ----------------------------------------------------
+        # KV CACHE WRITE
+        # ----------------------------------------------------
+
+        event = start_event(profile_stream)
+
+        self.block_pool.keys[
+            layer_idx,
+            new_token_block_ids_t,
+            :,
+            new_token_offsets_t,
+            :
+        ] = k
+
+        self.block_pool.values[
+            layer_idx,
+            new_token_block_ids_t,
+            :,
+            new_token_offsets_t,
+            :
+        ] = v
+
+        end_event("kv_write", event, profile_stream)
+
+        # ----------------------------------------------------
+        # FLASHINFER ATTENTION
+        # ----------------------------------------------------
+
+        event = start_event(profile_stream)
 
         attn_out = self.flashinfer_wrapper.run(
             q,
-            (self.block_pool.keys[layer_idx], self.block_pool.values[layer_idx]),
+            (
+                self.block_pool.keys[layer_idx],
+                self.block_pool.values[layer_idx]
+            )
         )
 
-        torch.cuda.synchronize()
-        tattn_end = time.perf_counter()
-        profile_stats_v2["attention"] += (tattn_end - tattn_start)
+        end_event("attention", event, profile_stream)
 
-        #  O projection --------------------------
-        torch.cuda.synchronize()
-        to_start = time.perf_counter()
+        # ----------------------------------------------------
+        # OUTPUT PROJECTION
+        # ----------------------------------------------------
 
-        attn_out = attn_out.reshape(batch_size, 1, self.hidden_size)
+        event = start_event(profile_stream)
+
+        attn_out = attn_out.reshape(
+            batch_size,
+            1,
+            self.hidden_size
+        )
+
         attn_out = layer.self_attn.o_proj(attn_out)
 
-        torch.cuda.synchronize()
-        to_end = time.perf_counter()
-
-        profile_stats_v2["o_proj"] += (to_end -  to_start)
+        end_event("o_proj", event, profile_stream)
 
         hidden_states = residual + attn_out
 
-        #------- MLP------------------------------
-        # torch.cuda.synchronize()
-        # tmlp_start = time.perf_counter()
+        # ----------------------------------------------------
+        # POST ATTENTION LAYER NORM
+        # ----------------------------------------------------
 
-        # residual = hidden_states
-        # hidden_states = layer.post_attention_layernorm(hidden_states)
-        # hidden_states = layer.mlp(hidden_states)
-        # hidden_states = residual + hidden_states
-
-        # torch.cuda.synchronize()
-        # tmlp_end = time.perf_counter()
-
-        # profile_stats_v2["mlp"] += (tmlp_end - tmlp_start)
-
-        #------------- MLP Profiling
         residual = hidden_states
 
-        #1. post-attention layernorm
-        torch.cuda.synchronize()
-        tmln_start = time.perf_counter()
+        event = start_event(profile_stream)
 
-        hidden_states = layer.post_attention_layernorm(hidden_states)
+        hidden_states = layer.post_attention_layernorm(
+            hidden_states
+        )
 
-        torch.cuda.synchronize()
-        tmln_end = time.perf_counter()
+        end_event("mlp_layernorm", event, profile_stream)
 
-        profile_stats_v2["mlp_layernorm"] += (tmln_end - tmln_start)
+        # ----------------------------------------------------
+        # MLP GATE PROJECTION
+        # ----------------------------------------------------
 
+        # event = start_event(profile_stream)
 
-        # ---------------- MLP CORE PROFILING ----------------
+        # gate = layer.mlp.gate_proj(hidden_states)
 
-        # gate projection
-        torch.cuda.synchronize()
-        tgate_start = time.perf_counter()
+        # end_event("mlp_gate_proj", event, profile_stream)
 
-        gate = layer.mlp.gate_proj(hidden_states)
+        # # ----------------------------------------------------
+        # # MLP UP PROJECTION
+        # # ----------------------------------------------------
 
-        torch.cuda.synchronize()
-        tgate_end = time.perf_counter()
+        # event = start_event(profile_stream)
 
-        profile_stats_v2["mlp_gate_proj"] += (tgate_end - tgate_start)
+        # up = layer.mlp.up_proj(hidden_states)
 
-
-        # up projection
-        torch.cuda.synchronize()
-        tup_start = time.perf_counter()
-
-        up = layer.mlp.up_proj(hidden_states)
-
-        torch.cuda.synchronize()
-        tup_end = time.perf_counter()
-
-        profile_stats_v2["mlp_up_proj"] += (tup_end - tup_start)
+        # end_event("mlp_up_proj", event, profile_stream)
 
 
-        # SiLU activation
-        torch.cuda.synchronize()
-        tact_start = time.perf_counter()
+        # ----------------------------------------------------
+        # FUSED GATE + UP PROJECTION
+        # ----------------------------------------------------
+
+        event = start_event(profile_stream)
+
+        gate_up = torch.nn.functional.linear(
+          hidden_states,
+          self.fused_gate_up_weights[layer_idx]
+        )
+
+        end_event("mlp_gate_up_proj", event, profile_stream)
+
+        gate, up = gate_up.chunk(2, dim=-1)
+
+        # ----------------------------------------------------
+        # SILU ACTIVATION
+        # ----------------------------------------------------
+
+        event = start_event(profile_stream)
 
         gate = layer.mlp.act_fn(gate)
 
-        torch.cuda.synchronize()
-        tact_end = time.perf_counter()
+        end_event("mlp_activation", event, profile_stream)
 
-        profile_stats_v2["mlp_activation"] += (tact_end - tact_start)
+        # ----------------------------------------------------
+        # ELEMENTWISE MULTIPLICATION
+        # ----------------------------------------------------
 
-
-        # Elementwise multiplication
-        torch.cuda.synchronize()
-        tmul_start = time.perf_counter()
+        event = start_event(profile_stream)
 
         hidden_states = gate * up
 
-        torch.cuda.synchronize()
-        tmul_end = time.perf_counter()
+        end_event("mlp_mul", event, profile_stream)
 
-        profile_stats_v2["mlp_mul"] += (tmul_end - tmul_start)
+        # ----------------------------------------------------
+        # MLP DOWN PROJECTION
+        # ----------------------------------------------------
 
-        # Down projection
-        torch.cuda.synchronize()
-        tdown_start = time.perf_counter()
+        event = start_event(profile_stream)
 
         hidden_states = layer.mlp.down_proj(hidden_states)
 
-        torch.cuda.synchronize()
-        tdown_end = time.perf_counter()
+        end_event("mlp_down_proj", event, profile_stream)
 
-        profile_stats_v2["mlp_down_proj"] += (tdown_end - tdown_start)
+        # ----------------------------------------------------
+        # RESIDUAL ADDITION
+        # ----------------------------------------------------
 
-
-
-        # 3. Residual addition
-        torch.cuda.synchronize()
-        tres_start = time.perf_counter()
+        event = start_event(profile_stream)
 
         hidden_states = residual + hidden_states
 
-        torch.cuda.synchronize()
-        tres_end = time.perf_counter()
+        end_event("mlp_residual", event, profile_stream)
 
-        profile_stats_v2["mlp_residual"] += (tres_end - tres_start)
+    # ========================================================
+    # FINAL HEAD
+    # ========================================================
 
+    event = start_event(profile_stream)
 
-    # ------ final Head-------------------
-    torch.cuda.synchronize()
-    tf_start = time.perf_counter()
     hidden_states = self.final_norm(hidden_states)
+
     logits = self.lm_head(hidden_states)
+
     next_tokens = logits[:, -1, :].argmax(dim=-1)
 
-    torch.cuda.synchronize()
-    tf_end = time.perf_counter()
-    profile_stats_v2["final_head"] += (tf_end - tf_start)
+    end_event("final_head", event, profile_stream)
 
-    #---- Bookkeeping-----
-    torch.cuda.synchronize()
-    tbk_start = time.perf_counter()
+    # End GPU timeline before CPU bookkeeping.
+    end_event("decode_gpu_timeline", total_gpu_start, profile_stream)
+
+    # ========================================================
+    # BOOKKEEPING
+    # ========================================================
+
+    bookkeeping_start = time.perf_counter()
+
+    # One batch-level device-to-host transfer instead of
+    # one .item() synchronization for every request.
+    token_list = next_tokens.detach().cpu().tolist()
+
+    next_tokens_2d = next_tokens.view(batch_size, 1)
 
     for i, req in enumerate(active_reqs):
-        token = next_tokens[i].item()
-        req.last_token = next_tokens[i].view(1, 1)
+
+        token = token_list[i]
+
+        req.last_token = next_tokens_2d[i:i+1].view(1, 1)
+
         req.output_tokens.append(token)
+
         req.num_generated += 1
+
         req.state.total_tokens += 1
-        if (token == self.tokenizer.eos_token_id or
-            req.num_generated >= req.max_new_tokens):
-              req.finished = True
 
-    torch.cuda.synchronize()
-    tbk_end = time.perf_counter()
-    profile_stats_v2["bookkeeping"] += (tbk_end - tbk_start)
-    profile_stats_v2["steps"] += 1
+        if (
+            token == self.tokenizer.eos_token_id
+            or req.num_generated >= req.max_new_tokens
+        ):
+            req.finished = True
 
+    add_cpu_time(
+        "bookkeeping_host",
+        time.perf_counter() - bookkeeping_start
+    )
+
+    profile_steps += 1
+
+
+# ============================================================
+# PRINT PROFILER RESULTS
+# ============================================================
 
 def print_profile_summary_v2():
-    steps = profile_stats_v2["steps"]
-    if steps == 0:
-        print("No steps recorded.")
+
+    if profile_steps == 0:
+        print("No profiling data recorded.")
         return
-    total = sum(v for k, v in profile_stats_v2.items() if k != "steps")
-    print(f"\n===== FLASHINFER DECODE STEP PROFILE ({steps} steps) =====")
-    for key in ["meta_embed_rope", "qkv_proj", "kv_write", "attention", "o_proj",
-                "mlp_layernorm", "mlp_residual", "final_head", "bookkeeping",
-                "mlp_gate_proj","mlp_up_proj","mlp_activation","mlp_mul","mlp_down_proj",]:
-        ms_per_step = (profile_stats_v2[key] / steps) * 1000
-        pct = (profile_stats_v2[key] / total) * 100 if total > 0 else 0
-        print(f"{key:16s}: {ms_per_step:7.3f} ms/step  ({pct:5.1f}%)")
-    print(f"{'TOTAL':16s}: {(total/steps)*1000:7.3f} ms/step")
+
+    # Synchronize ONCE, after all profiling events have been
+    # recorded. This is not done inside decode_step.
+    torch.cuda.synchronize()
+
+    print(
+        f"\n===== DECODE GPU PROFILE "
+        f"({profile_steps} steps) ====="
+    )
+
+    gpu_total = 0.0
+
+    for name, events in profile_events.items():
+
+        total_ms = sum(
+            start.elapsed_time(end)
+            for start, end in events
+        )
+
+        ms_per_step = total_ms / profile_steps
+
+        if name != "decode_gpu_timeline":
+          gpu_total += total_ms
+
+        print(
+            f"{name:24s}: "
+            f"{ms_per_step:9.3f} ms/step"
+        )
+
+    print("-" * 55)
+
+    print(
+        f"{'SUM OF GPU PHASES':24s}: "
+        f"{(gpu_total / profile_steps):9.3f} ms/step"
+    )
+
+    print(
+        f"\n===== CPU HOST TIMINGS "
+        f"({profile_steps} steps) ====="
+    )
+
+    for name, total_seconds in profile_cpu_stats.items():
+
+        ms_per_step = (
+            total_seconds / profile_steps
+        ) * 1000
+
+        print(
+            f"{name:24s}: "
+            f"{ms_per_step:9.3f} ms/step"
+        )
+
