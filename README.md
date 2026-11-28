@@ -405,7 +405,6 @@ LLM-Inference-Engine/
 └── README.md
 ```
 
-*Note: This is a conceptual organization of the project's major components. Adjust the paths to match the actual repository layout.*
 
 ---
 
