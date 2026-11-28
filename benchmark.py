@@ -1,8 +1,8 @@
-import time
+import time ,types
 import statistics
 
 # Configuration
-MAX_BATCH_SIZE = 32
+MAX_BATCH_SIZE = 80
 MAX_NEW_TOKENS = 100
 MAX_STEPS = 500
 
@@ -16,41 +16,53 @@ engine = ContinuousEngine(
     device=model.device,
     max_batch_size=MAX_BATCH_SIZE
 )
+engine.ignore_eos = True
 
 # engine.decode_step = types.MethodType(instrumented_decode_step_v2, engine)
-print_profile_summary_v2()
+# reset_profiler()
 
 
-# WARMUP not counted in benchmark stats
-
-print("\n--- Running warmup ---")
-
-warmup_prompts = [
-    "What is the capital of france?.",
-    "Why we breath oxygen only?",
-    "what is the work of ratina in eyes?",
-]
-
-for i, prompt in enumerate(warmup_prompts):
-    scheduler.submit(Request(9000 + i, prompt, 20))
-
-warmup_steps = 0
-while (scheduler.waiting or scheduler.active) and warmup_steps < 30:
-    scheduler.inject_if_possible()
-    engine.run_prefill()
-    if engine.scheduler.active:
-        engine.decode_step()
-    engine.cleanup()
-    warmup_steps += 1
-
-if torch.cuda.is_available():
-    torch.cuda.synchronize()
-
-print(f"--- Warmup complete ({warmup_steps} steps) ---\n")
+#===================================
+# some temproary codes
+# from torch.profiler import (
+#   profile,
+#   ProfilerActivity,
+#   schedule,
+#   tensorboard_trace_handler
+# )
 
 
+# profiler = profile(
+#     activities=[
+#         ProfilerActivity.CPU,
+#         ProfilerActivity.CUDA
+#     ],
 
+#     schedule=schedule(
+#         wait=5,
+#         warmup=5,
+#         active=20,
+#         repeat=1
+#     ),
+
+#     on_trace_ready=tensorboard_trace_handler(
+#         "./tinyllama_profiler_logs"
+#     ),
+
+#     record_shapes=True,
+#     profile_memory=False,
+#     with_stack=False
+# )
+
+# END of Temproary code
+#=====================================
+
+
+
+
+# --------------------------------------------------
 # Submit Initial Requests
+# --------------------------------------------------
 
 initial_prompts = [
     "Explain quantum computing.",
@@ -114,11 +126,13 @@ initial_prompts = [
 ]
 
 for i, prompt in enumerate(initial_prompts):
-    scheduler.submit(Request(i, prompt, MAX_NEW_TOKENS))
+  scheduler.submit(Request(i, prompt, MAX_NEW_TOKENS))
 
-print("\n Submitted initial requests")
+print("\n--- Submitted initial requests ---")
 
+# --------------------------------------------------
 # BENCHMARK METRICS
+# --------------------------------------------------
 
 start_time = time.perf_counter()
 
@@ -128,20 +142,54 @@ step_token_counts = []
 step_counter = 0
 new_requests_added = False
 
+# --------------------------------------------------
 # Serving Loop
+# --------------------------------------------------
+
+# with profiler:
 
 while True:
 
     if step_counter >= MAX_STEPS:
-        print("WARNING: Hit MAX_STEPS safety limit.")
-        break
+      print("WARNING: Hit MAX_STEPS safety limit.")
+      break
 
     scheduler.inject_if_possible()
 
     # Prefill
     engine.run_prefill()
 
+    # ==========================================================================
+    # if engine.scheduler.active:
+
+    #   if torch.cuda.is_available():
+    #     torch.cuda.synchronize()
+
+    #     tep_start = time.perf_counter()
+    #     engine.decode_step()
+
+    #     if torch.cuda.is_available():
+    #       torch.cuda.synchronize()
+
+    #       step_end = time.perf_counter()
+
+    #       step_latency_ms = (
+    #         step_end - step_start
+    #       ) * 1000
+
+    #       active_count = sum(
+    #         1 for r in engine.scheduler.active
+    #         if not r.finished and r.state is not None
+    #       )
+
+    #       step_latencies.append(step_latency_ms)
+    #       step_token_counts.append(active_count)
+
+    #===========================================================================
+
+    # ----------------------------------------------
     # Measure ONE complete decode step
+    # ----------------------------------------------
 
     if engine.scheduler.active:
 
@@ -173,7 +221,9 @@ while True:
 
     step_counter += 1
 
+    # ----------------------------------------------
     # Dynamic Injection
+    # ----------------------------------------------
 
     if step_counter == 5 and not new_requests_added:
 
@@ -211,12 +261,23 @@ while True:
 
         new_requests_added = True
 
+    # profiler.step() #=============================================================
     # Exit
     if not scheduler.waiting and not scheduler.active:
         break
 
+# print("\n===== PYTORCH PROFILER: CUDA OPERATORS =====")
 
+# print(
+#     profiler.key_averages(group_by_input_shape=True).table(
+#         sort_by="self_cuda_time_total",
+#         row_limit=40
+#     )
+# )
+
+# --------------------------------------------------
 # FINAL METRICS
+# --------------------------------------------------
 
 total_time = time.perf_counter() - start_time
 
@@ -225,20 +286,6 @@ all_requests = (
     + list(scheduler.active)
     + list(scheduler.completed)
 )
-
-# PRINT GENERATED OUTPUTS
-
-print("\n===== GENERATED OUTPUTS")
-
-for req in scheduler.completed:
-    generated_text = tokenizer.decode(
-        req.output_tokens,
-        skip_special_tokens=True
-    )
-    print(f"\n--- Request {req.req_id} ---")
-    print(f"Prompt:    {req.prompt}")
-    print(f"Generated: {generated_text}")
-
 
 total_tokens_generated = sum(
     len(req.output_tokens)
@@ -263,7 +310,9 @@ decode_tok_per_sec = (
 )
 
 
+# --------------------------------------------------
 # LATENCY STATISTICS
+# --------------------------------------------------
 
 if step_latencies:
 
@@ -302,6 +351,10 @@ print(f"P90 latency:        {p90_latency:.3f} ms")
 print(f"P95 latency:        {p95_latency:.3f} ms")
 print(f"Min latency:        {min_latency:.3f} ms")
 print(f"Max latency:        {max_latency:.3f} ms")
+
+# engine.rope_profiler.report()  # this is for rope kernel launch overhead profiler
+# engine.mem_profiler.report()  # this is for rope memory movement overhead profiler
+
 
 print("\n===== THROUGHPUT =====")
 
